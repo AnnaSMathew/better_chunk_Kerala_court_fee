@@ -3,7 +3,18 @@ import json
 import textwrap
 import streamlit as st
 import ollama
-
+# Global ollama client - persistent across reruns
+import httpx
+_ollama_client = ollama.Client(
+    host="http://127.0.0.1:11434",
+    timeout=httpx.Timeout(120.0, connect=10.0)
+)
+import nest_asyncio
+nest_asyncio.apply()
+import os
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ["HF_DATASETS_OFFLINE"] = "1"
+os.environ["HF_HUB_OFFLINE"] = "1"
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
@@ -22,7 +33,10 @@ KEY_SECTIONS = [
     "Section 22",
     "Section 25",
     "Section 27",
+    "Section 29",  # ← new
+    "Section 33",  # ← new
     "Section 37",
+    "Section 38",  # ← new
     "Section 40",
     "Section 42",
     "Section 50",
@@ -32,7 +46,10 @@ SECTION_TO_ALGORITHM = {
     "Section 22": "calculate_money_suit_fee",
     "Section 25": "calculate_declaration_fee",
     "Section 27": "calculate_injunction_fee",
+    "Section 29": "calculate_possession_fee",       # ← new
+    "Section 33": "calculate_mortgage_fee",          # ← new
     "Section 37": "calculate_partition_fee",
+    "Section 38": "calculate_joint_possession_fee",  # ← new
     "Section 40": "calculate_cancellation_fee",
     "Section 42": "calculate_specific_performance_fee",
     "Section 50": "calculate_other_suit_fee",
@@ -45,7 +62,8 @@ SECTION_TO_ALGORITHM = {
 @st.cache_resource
 def load_embeddings():
     return HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2"
+        model_name="sentence-transformers/all-MiniLM-L6-v2",
+        model_kwargs={"local_files_only": True}
     )
 
 
@@ -57,7 +75,13 @@ def load_vectorstore():
         embeddings,
         allow_dangerous_deserialization=True
     )
-
+@st.cache_resource
+def get_ollama_client():
+    import httpx
+    return ollama.Client(
+        host="http://127.0.0.1:11434",
+        timeout=httpx.Timeout(120.0, connect=10.0)
+    )
 
 # =========================================================
 # VECTORSTORE HELPERS
@@ -78,14 +102,12 @@ def get_section_doc(vectorstore, section_name: str):
     return None
 
 
-def get_candidate_section_docs(vectorstore):
-    docs = []
-    for sec in KEY_SECTIONS:
-        doc = get_section_doc(vectorstore, sec)
-        if doc:
-            docs.append(doc)
-    return docs
-
+def get_candidate_section_docs(vectorstore, case_facts: str = ""):
+    # Search ONLY within 7 focused sections
+    # Much faster and more accurate than searching 200+ chunks
+    results = vectorstore.similarity_search(case_facts, k=7)
+    return results
+    
 
 # =========================================================
 # OLLAMA ANALYSIS
@@ -115,7 +137,10 @@ Your job is to classify the suit into the BEST PRIMARY SECTION from this fixed l
 - Section 22
 - Section 25
 - Section 27
+- Section 29  
+- Section 33  
 - Section 37
+- Section 38  
 - Section 40
 - Section 42
 - Section 50
@@ -127,58 +152,87 @@ Step 1: Identify the dominant relief from one of these:
 - money_recovery
 - declaration
 - injunction
+- possession        
+- mortgage          
 - partition
+- joint_possession  
 - cancellation
 - specific_performance
 - other
 
 Step 2: Map dominant relief to section:
-- money_recovery -> Section 22
-- declaration -> Section 25
-- injunction -> Section 27
-- partition -> Section 37
-- cancellation -> Section 40
+- money_recovery       -> Section 22
+- declaration          -> Section 25
+- injunction           -> Section 27
+- possession           -> Section 29  
+- mortgage             -> Section 33  
+- partition            -> Section 37
+- joint_possession     -> Section 38  
+- cancellation         -> Section 40
 - specific_performance -> Section 42
-- other -> Section 50
+- other                -> Section 50
 
-Very important rules:
-- If the plaintiff mainly seeks refund, recovery of money, damages, compensation, amount due, or interest on money, choose money_recovery -> Section 22.
-- If the dispute arises from a contract but the plaintiff mainly wants money back or damages, DO NOT choose Section 42.
-- Choose Section 42 only if the plaintiff mainly wants enforcement of the contract itself, such as directing execution, completion, sale deed execution, or specific performance.
-- If injunction is only supporting another main relief, do not choose Section 27 as primary.
-- If declaration is only supporting another main relief, do not choose Section 25 as primary.
-- If cancellation is the main relief, prefer Section 40 even if declaration/injunction is also asked.
-- Use Section 50 only if none of the above clearly fit.
-The fields must be internally consistent.
-If dominant_relief is money_recovery, primary_section must be Section 22.
-If dominant_relief is partition, primary_section must be Section 37.
-If dominant_relief is cancellation, primary_section must be Section 40.
-If dominant_relief is declaration, primary_section must be Section 25.
-If dominant_relief is injunction, primary_section must be Section 27.
+CLASSIFICATION RULES:
+
+To identify the correct section, answer these questions in order:
+
+Q1: What is the plaintiff's PRIMARY GOAL?
+- Get money / refund / damages / compensation → money_recovery → Section 22
+- Get a court declaration of right or title → declaration → Section 25
+- Stop defendant from doing something → injunction → Section 27
+- Get back possession lost within 6 months under Specific Relief Act → possession → Section 29
+- Recover money due on mortgage OR redeem/foreclose mortgage → mortgage → Section 33
+- Divide jointly owned property and get separate share → partition → Section 37
+- Restore joint possession as co-owner → joint_possession → Section 38
+- Cancel a deed or document → cancellation → Section 40
+- Force defendant to complete/execute a contract → specific_performance → Section 42
+- None of the above → other → Section 50
+
+STRICT BOUNDARIES:
+- Section 22 vs 33: if mortgage is involved and plaintiff wants 
+  mortgage amount recovered or property sold → Section 33, NOT Section 22
+- Section 22 vs 42: money back = Section 22, enforce contract = Section 42
+- Section 37 vs 38: separate share = Section 37, joint possession = Section 38
+- Section 29 vs 38: sole owner dispossessed = Section 29, co-owner excluded = Section 38
+- "partition wall/work" in facts = construction work, NOT legal partition → never Section 37
+
+CONSISTENCY RULES (must follow strictly):
+If dominant_relief is money_recovery,    primary_section must be Section 22.
+If dominant_relief is declaration,       primary_section must be Section 25.
+If dominant_relief is injunction,        primary_section must be Section 27.
+If dominant_relief is possession,        primary_section must be Section 29.
+If dominant_relief is mortgage,          primary_section must be Section 33.
+If dominant_relief is partition,         primary_section must be Section 37.
+If dominant_relief is joint_possession,  primary_section must be Section 38.
+If dominant_relief is cancellation,      primary_section must be Section 40.
 If dominant_relief is specific_performance, primary_section must be Section 42.
-If dominant_relief is other, primary_section must be Section 50.
+If dominant_relief is other,             primary_section must be Section 50.
 
-The suit_type must match the dominant_relief and primary_section.
-Do not output contradictory combinations.
-
-Use ONLY one of these algorithms:
-- calculate_money_suit_fee
-- calculate_declaration_fee
-- calculate_injunction_fee
-- calculate_partition_fee
-- calculate_cancellation_fee
-- calculate_specific_performance_fee
-- calculate_other_suit_fee
-
-Algorithm mapping:
+ALGORITHM MAPPING:
 - Section 22 -> calculate_money_suit_fee
 - Section 25 -> calculate_declaration_fee
 - Section 27 -> calculate_injunction_fee
+- Section 29 -> calculate_possession_fee
+- Section 33 -> calculate_mortgage_fee
 - Section 37 -> calculate_partition_fee
+- Section 38 -> calculate_joint_possession_fee
 - Section 40 -> calculate_cancellation_fee
 - Section 42 -> calculate_specific_performance_fee
 - Section 50 -> calculate_other_suit_fee
 
+REQUIRED INPUTS PER SECTION:
+- claim_amount              (Section 22)
+- market_value              (Section 25, 27)
+- market_value              (Section 29)
+- amount_claimed            (Section 33)
+- share_market_value        (Section 37)
+- market_value              (Section 38)
+- document_value            (Section 40)
+- consideration_amount      (Section 42)
+- subject_matter_value      (Section 50)
+
+secondary_sections should NOT include the primary_section.
+Leave secondary_sections as empty array [] if no genuine secondary section exists.
 CASE FACTS:
 {case_facts}
 
@@ -201,95 +255,178 @@ Return STRICT JSON ONLY in this exact format:
 def apply_section_overrides(case_facts: str, parsed: dict):
     facts = case_facts.lower()
 
+    # ── Keyword detection ──
     money_words = [
         "refund", "recover", "recovery", "damages", "compensation",
-        "amount due", "money due", "interest", "pay rs", "pay ₹",
+        "amount due", "money due", "pay rs", "pay ₹",
         "refund of advance", "loss", "financial loss"
     ]
-
     specific_performance_words = [
-        "specific performance", "execute the sale deed", "execute sale deed",
-        "perform the agreement", "enforce the agreement", "complete the contract",
-        "direct the defendant to execute", "direct the defendant to perform"
+        "specific performance", "execute the sale deed",
+        "execute sale deed", "perform the agreement",
+        "enforce the agreement", "complete the contract",
+        "direct the defendant to execute"
     ]
-
     cancellation_words = [
-        "cancel the deed", "cancellation of deed", "cancel document",
-        "set aside the deed", "void the document", "annul the document"
+    "cancel the deed",
+    "cancellation of deed",
+    "cancellation of the deed",
+    "cancellation of registered",        # ← add
+    "cancellation of sale deed",         # ← add
+    "cancellation of the registered",    # ← add
+    "cancel document",
+    "set aside the deed",
+    "set aside the sale deed",           # ← add
+    "void the document",
+    "void the deed",                     # ← add
+    "annul the document",
+    "seeking cancellation",              # ← add
+    "cancel the registered",  
     ]
-
-    partition_words = [
-        "partition", "separate possession", "divide the property", "share in the property"
+    partition_property_words = [
+        "partition of property", "partition suit",
+        "joint family property", "coparcenary",
+        "ancestral property", "separate possession of share",
+        "divide the property"
     ]
-
     injunction_words = [
-        "permanent injunction", "temporary injunction", "restrain the defendant",
-        "prohibit", "injunction"
+        "permanent injunction", "temporary injunction",
+        "restrain the defendant", "prohibit", "injunction"
     ]
-
     declaration_words = [
-        "declare that", "declaration", "declare the plaintiff", "declare title"
+        "declare that", "declaration",
+        "declare the plaintiff", "declare title"
+    ]
+    possession_words = [
+        "restoration of possession",
+        "section 9 of specific relief act",
+        "dispossessed",
+        "forcibly evicted",
+        "possession within six months"
+    ]
+    mortgage_words = [
+        "mortgage deed", "mortgaged property",
+        "mortgage amount", "redemption of mortgage",
+        "foreclosure", "secured by mortgage",
+        "registered mortgage", "sale of mortgaged property",
+        "recovery of mortgage"
+    ]
+    joint_possession_words = [
+        "joint possession",
+        "restoration of joint possession",
+        "co-owner excluded",
+        "joint owner excluded"
     ]
 
     asks_money = any(w in facts for w in money_words)
     asks_specific_performance = any(w in facts for w in specific_performance_words)
     asks_cancellation = any(w in facts for w in cancellation_words)
-    asks_partition = any(w in facts for w in partition_words)
+    asks_partition = any(w in facts for w in partition_property_words)
     asks_injunction = any(w in facts for w in injunction_words)
     asks_declaration = any(w in facts for w in declaration_words)
+    asks_possession = any(w in facts for w in possession_words)
+    asks_mortgage = any(w in facts for w in mortgage_words)
+    asks_joint_possession = any(w in facts for w in joint_possession_words)
 
-    current_section = parsed.get("primary_section", "").strip()
+    # ── EARLY EXIT: trust LLaMA if dominant relief is correct ──
+   
 
-    # Strong override rules
-    if asks_money and not asks_specific_performance and current_section == "Section 42":
-        parsed["primary_section"] = "Section 22"
-        parsed["algorithm"] = "calculate_money_suit_fee"
-        parsed["reason"] = "Overridden to Section 22 because the dominant relief is money recovery/damages, not specific performance."
+    # ── Priority order overrides ──
+    # 1. Mortgage FIRST — before money check
+    if asks_mortgage:
+        parsed["primary_section"] = "Section 33"
+        parsed["algorithm"] = "calculate_mortgage_fee"
+        parsed["reason"] = "Overridden to Section 33 - mortgage suit."
 
-    elif asks_cancellation and current_section in ["Section 25", "Section 27"]:
+    # 2. Possession
+    elif asks_possession:
+        parsed["primary_section"] = "Section 29"
+        parsed["algorithm"] = "calculate_possession_fee"
+        parsed["reason"] = "Overridden to Section 29 - possession suit."
+
+    # 3. Cancellation
+    elif asks_cancellation:
         parsed["primary_section"] = "Section 40"
         parsed["algorithm"] = "calculate_cancellation_fee"
-        parsed["reason"] = "Overridden to Section 40 because cancellation is the substantive relief."
+        parsed["reason"] = "Overridden to Section 40 - cancellation suit."
 
+    # 4. Partition — only for actual property partition
     elif asks_partition:
         parsed["primary_section"] = "Section 37"
         parsed["algorithm"] = "calculate_partition_fee"
-        parsed["reason"] = "Overridden to Section 37 because the suit is for partition/separate possession."
+        parsed["reason"] = "Overridden to Section 37 - partition suit."
 
-    elif asks_specific_performance:
+    # 5. Joint possession
+    elif asks_joint_possession and not asks_partition:
+        parsed["primary_section"] = "Section 38"
+        parsed["algorithm"] = "calculate_joint_possession_fee"
+        parsed["reason"] = "Overridden to Section 38 - joint possession suit."
+
+    # 6. Specific performance
+    elif asks_specific_performance and not asks_money:
         parsed["primary_section"] = "Section 42"
         parsed["algorithm"] = "calculate_specific_performance_fee"
-        parsed["reason"] = "Overridden to Section 42 because the suit seeks enforcement of the contract itself."
+        parsed["reason"] = "Overridden to Section 42 - specific performance."
 
-    elif asks_money and not asks_cancellation and not asks_partition and not asks_specific_performance:
+    # 7. Money — last because many suits mention money
+    elif asks_money and not asks_specific_performance:
         parsed["primary_section"] = "Section 22"
         parsed["algorithm"] = "calculate_money_suit_fee"
-        parsed["reason"] = "Overridden to Section 22 because the dominant relief is money recovery."
+        parsed["reason"] = "Overridden to Section 22 - money recovery."
 
-    elif asks_declaration and not asks_cancellation and not asks_partition and not asks_specific_performance and not asks_money:
+    # 8. Declaration
+    elif asks_declaration and not asks_cancellation \
+            and not asks_partition and not asks_specific_performance \
+            and not asks_money and not asks_mortgage:
         parsed["primary_section"] = "Section 25"
         parsed["algorithm"] = "calculate_declaration_fee"
-        parsed["reason"] = "Overridden to Section 25 because declaration is the dominant relief."
+        parsed["reason"] = "Overridden to Section 25 - declaration suit."
 
-    elif asks_injunction and not asks_cancellation and not asks_partition and not asks_specific_performance and not asks_money:
+    # 9. Injunction
+    elif asks_injunction and not asks_cancellation \
+            and not asks_partition and not asks_specific_performance \
+            and not asks_money and not asks_mortgage:
         parsed["primary_section"] = "Section 27"
         parsed["algorithm"] = "calculate_injunction_fee"
-        parsed["reason"] = "Overridden to Section 27 because injunction is the dominant relief."
+        parsed["reason"] = "Overridden to Section 27 - injunction suit."
+
+    # ── Final consistency enforcement ──
+    section = parsed.get("primary_section", "")
+    parsed["algorithm"] = SECTION_TO_ALGORITHM.get(
+        section, "calculate_other_suit_fee"
+    )
 
     return parsed
 
 def analyze_case(case_facts: str):
     vectorstore = load_vectorstore()
-    candidate_docs = get_candidate_section_docs(vectorstore)
+    candidate_docs = get_candidate_section_docs(vectorstore, case_facts)
     prompt = build_prompt(case_facts, candidate_docs)
+    print("\n=== SECTIONS BEING SENT TO LLAMA ===")
+    for doc in candidate_docs:
+        print(f"Section: {doc.metadata.get('section_hint')}")
+    print("=====================================\n")
 
-    response = ollama.chat(
-        model=OLLAMA_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        options={"temperature":0}
+    # Check prompt size
+    print(f"Prompt length: {len(prompt)} characters")
+
+    import requests
+    response = requests.post(
+        "http://127.0.0.1:11434/api/chat",
+        json={
+            "model": OLLAMA_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "options": {
+                "temperature": 0,
+                "num_ctx": 2048  # limit context window
+            }
+        },
+        timeout=300  # increase to 5 minutes
     )
-
-    raw_output = response["message"]["content"].strip()
+    
+    raw_output = response.json()["message"]["content"].strip()
+    # rest unchanged...
 
     try:
         parsed = json.loads(raw_output)
@@ -311,8 +448,6 @@ def analyze_case(case_facts: str):
             parsed["algorithm"] = expected_algorithm
 
     return parsed, raw_output
-
-
 # =========================================================
 # MINIMAL COURT FEE INPUTS (ONLY REQUIRED)
 # =========================================================
@@ -507,7 +642,53 @@ def render_minimal_fee_inputs(algorithm: str):
             step=1000.0,
             format="%.2f"
         )
+    elif algorithm == "calculate_possession_fee":
+        inputs["market_value"] = st.number_input(
+            "Market Value of Property (₹)",
+            min_value=0.0,
+            step=1000.0,
+            format="%.2f"
+        )
 
+    elif algorithm == "calculate_mortgage_fee":
+        mortgage_type = st.selectbox(
+            "Mortgage Suit Type",
+            [
+                "recovery",
+                "redemption",
+                "foreclosure",
+            ]
+        )
+        inputs["mortgage_type"] = mortgage_type
+
+        if mortgage_type == "redemption":
+            inputs["amount_claimed"] = st.number_input(
+                "Amount Due on Mortgage as Stated in Plaint (₹)",
+                min_value=0.0,
+                step=1000.0,
+                format="%.2f"
+            )
+            inputs["principal_amount"] = st.number_input(
+                "Principal Amount Secured Under Mortgage (₹)",
+                min_value=0.0,
+                step=1000.0,
+                format="%.2f"
+            )
+        else:
+            inputs["amount_claimed"] = st.number_input(
+                "Amount Claimed (₹)",
+                min_value=0.0,
+                step=1000.0,
+                format="%.2f"
+            )
+
+    elif algorithm == "calculate_joint_possession_fee":
+        inputs["market_value"] = st.number_input(
+            "Market Value of Plaintiff's Share (₹)",
+            min_value=0.0,
+            step=1000.0,
+            format="%.2f"
+        )
     # Only minimal optional fee payment fields
     st.subheader("Optional Payment Details")
     inputs["main_fee_paid"] = st.number_input(

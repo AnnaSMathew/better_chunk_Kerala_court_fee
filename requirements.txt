@@ -1,0 +1,14 @@
+streamlit
+ollama
+reportlab
+langchain-core
+langchain-community
+langchain-huggingface
+faiss-cpu
+sentence-transformers
+pypdf
+torch
+transformers
+requests
+nest-asyncio
+httpx
